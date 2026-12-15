@@ -27,7 +27,7 @@ struct BatchDetections {
         CUDA_TRY(counts.fill(0, stream));
         // Init Event
         if (!readyEvent) {
-            CUDA_TRY(CudaEvent::Create(readyEvent, cudaStreamNonBlocking));
+            CUDA_TRY(CudaEvent::Create(readyEvent, cudaEventDisableTiming));
         }
         return CudaError();
     }

@@ -34,7 +34,7 @@ struct BatchData {
 
         // Init Event
         if (!readyEvent) {
-            CUDA_TRY(CudaEvent::Create(readyEvent, cudaStreamNonBlocking));
+            CUDA_TRY(CudaEvent::Create(readyEvent, cudaEventDisableTiming));
         }
 
         // Reserve CPU strings (optional optimization)

@@ -1,5 +1,6 @@
 # Use the TensorRT 10.3 development image for JetPack 6.1 (Includes CUDA 12.6)
-FROM ghcr.io/igkho/l4t-tensorrt:r10.3.0-devel
+ARG BASE_IMAGE=nvcr.io/nvidia/l4t-tensorrt:r10.3.0-devel
+FROM ${BASE_IMAGE}
 
 # Prevent apt-get from prompting for timezone/keyboard configurations
 ENV DEBIAN_FRONTEND=noninteractive
@@ -27,7 +28,7 @@ RUN apt-get update && apt-get install -y \
     -o Dpkg::Options::="--force-confold" \
     pkg-config \
     cmake \
-    wget \   
+    wget \
     unzip \
     nvidia-l4t-jetson-multimedia-api \
     libv4l-dev \

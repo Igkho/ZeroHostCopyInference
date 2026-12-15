@@ -42,6 +42,7 @@ jobs:
           context: .
           file: Dockerfile
           load: true
+          pull: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
@@ -70,13 +71,7 @@ jobs:
 
       - name: Push Docker image (x64)
         if: success()
-        uses: docker/build-push-action@v4
-        with:
-          context: .
-          file: Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+        run: docker push "${{ steps.meta.outputs.tags }}"
       
       - name: Clean up dangling Docker images on x64
         if: always() # Ensures it runs even if tests fail
@@ -116,6 +111,7 @@ jobs:
           context: .
           file: Dockerfile.jetson
           load: true
+          pull: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
@@ -143,13 +139,7 @@ jobs:
 
       - name: Push Docker image (Jetson)
         if: success()
-        uses: docker/build-push-action@v4
-        with:
-          context: .
-          file: Dockerfile.jetson
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+        run: docker push "${{ steps.meta.outputs.tags }}"
 
       - name: Clean up dangling Docker images on Jetson
         if: always() # Runs even if previous steps fail

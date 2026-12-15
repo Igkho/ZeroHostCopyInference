@@ -148,7 +148,7 @@ endif()
 # --- Sources ---
 file(GLOB_RECURSE SOURCES src/*.cpp src/*.cu include/*.h)
 
-file(GLOB_RECURSE TESTS src/*.cpp src/*.cu include/*.h tests/*.cpp test/*.cu tests/*.h)
+file(GLOB_RECURSE TESTS src/*.cpp src/*.cu include/*.h tests/*.cpp tests/*.cu tests/*.h)
 list(REMOVE_ITEM TESTS ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp)
 
 # Strip FFmpeg source implementation from Jetson build
@@ -304,6 +304,3 @@ if(FETCH_TEST_DATA)
     # Force executables to wait for the download to finish!
     add_dependencies(ZeroCopyInference fetch_frames)
 endif()
-
-# Standard definitions
-target_compile_definitions(ZeroCopyInference PRIVATE -DUNICODE)

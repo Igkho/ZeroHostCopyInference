@@ -33,26 +33,28 @@ CudaError TrtDetector::Init(const std::string& modelPath) {
     CUDA_TRY(CudaStream::Create(cuda_stream_, cudaStreamNonBlocking));
 
     fs::path inputPath(modelPath);
-    fs::path enginePath = inputPath;
+    const bool isEngineInput =
+        (inputPath.extension() == ".engine" || inputPath.extension() == ".plan");
 
-    // Determine the expected engine path
-    if (inputPath.extension() != ".engine" && inputPath.extension() != ".plan") {
-        enginePath = inputPath;
+    if (isEngineInput) {
+        CUDA_TRY(LoadEngine(inputPath.string()));
+    } else {
+        fs::path enginePath = inputPath;
         enginePath.replace_extension(".engine");
-    }
 
-    // Load or Build
-    bool loaded = false;
-    if (fs::exists(enginePath)) {
-        CudaError err = LoadEngine(enginePath.string());
-        if (!CudaError::IsFailure(err)) {
-            loaded = true;
-        } else {
-            std::cout << "[TRT] Cached engine failed to load (" << err.Text() << "). Rebuilding..." << std::endl;
+        // Load or Build
+        bool loaded = false;
+        if (fs::exists(enginePath)) {
+            CudaError err = LoadEngine(enginePath.string());
+            if (!CudaError::IsFailure(err)) {
+                loaded = true;
+            } else {
+                std::cout << "[TRT] Cached engine failed to load (" << err.Text() << "). Rebuilding..." << std::endl;
+            }
         }
-    }
-    if (!loaded) {
-        CUDA_TRY(BuildEngine(inputPath.string(), enginePath.string()));
+        if (!loaded) {
+            CUDA_TRY(BuildEngine(inputPath.string(), enginePath.string()));
+        }
     }
 
     // Pre-allocate Memory Pool
@@ -108,14 +110,19 @@ CudaError TrtDetector::DeserializeEngine(const void* blob, std::size_t size) {
 }
 
 CudaError TrtDetector::LoadEngine(const std::string& enginePath) {
-
+    if (!fs::is_regular_file(enginePath)) {
+        return CudaError(ERROR_SOURCE, "Engine path is not a regular file: " + enginePath);
+    }
     std::ifstream file(enginePath, std::ios::binary | std::ios::ate);
     if (!file.good()) {
-        CudaError(ERROR_SOURCE, "Could not open engine file: " + enginePath);
+        return CudaError(ERROR_SOURCE, "Could not open engine file: " + enginePath);
     }
 
     std::cout << "[TRT] Loading cached engine: " << enginePath << std::endl;
     std::streamsize size = file.tellg();
+    if (size <= 0) {
+        return CudaError(ERROR_SOURCE, "Engine file is empty or unreadable: " + enginePath);
+    }
     file.seekg(0, std::ios::beg);
     std::vector<char> buffer(size);
     if (!file.read(buffer.data(), size)) {
@@ -125,11 +132,13 @@ CudaError TrtDetector::LoadEngine(const std::string& enginePath) {
 }
 
 CudaError TrtDetector::BuildEngine(const std::string& onnxPath, const std::string& savePath) {
+    if (!fs::is_regular_file(onnxPath) || fs::file_size(onnxPath) == 0) {
+        return CudaError(ERROR_SOURCE, "ONNX file is missing, empty, or not a regular file: " + onnxPath);
+    }
     auto builder = std::unique_ptr<nvinfer1::IBuilder>(nvinfer1::createInferBuilder(*logger_));
     auto network = std::unique_ptr<nvinfer1::INetworkDefinition>(builder->createNetworkV2(0));
     auto config = std::unique_ptr<nvinfer1::IBuilderConfig>(builder->createBuilderConfig());
     auto parser = std::unique_ptr<nvonnxparser::IParser>(nvonnxparser::createParser(*network, *logger_));
-
     if (!parser->parseFromFile(onnxPath.c_str(), static_cast<int>(nvinfer1::ILogger::Severity::kWARNING))) {
         return CudaError(ERROR_SOURCE, "Failed to parse ONNX file: " + onnxPath);
     }

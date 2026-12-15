@@ -36,7 +36,7 @@ struct FrameResources {
         CUDA_TRY(nmsMask.resize(1, stream));
 
         // Init Event
-        CUDA_TRY(CudaEvent::Create(readyEvent, cudaStreamNonBlocking));
+        CUDA_TRY(CudaEvent::Create(readyEvent, cudaEventDisableTiming));
 
         return CudaError();
     }

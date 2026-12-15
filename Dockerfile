@@ -1,5 +1,6 @@
 # Use NVIDIA's official image with TensorRT and CUDA pre-installed
-FROM ghcr.io/igkho/tensorrt:24.07-py3
+ARG BASE_IMAGE=nvcr.io/nvidia/tensorrt:24.07-py3
+FROM ${BASE_IMAGE}
 
 # 1. Install System Dependencies (FFMpeg, CMake)
 RUN apt-get update && apt-get install -y \

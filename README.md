@@ -4,15 +4,13 @@
 ![Platform](https://img.shields.io/badge/Platform-Linux_x64_%7C_Jetson_Orin-blue)
 ![Language](https://img.shields.io/badge/Language-C%2B%2B17_%7C_CUDA-green)
 [![Published in Towards AI](https://img.shields.io/badge/Towards_AI-Architectural_Deep_Dive-blue?logo=medium)](https://pub.towardsai.net/zero-host-copy-inference-keeping-the-cpu-out-of-the-hot-path-in-a-c-cuda-pipeline-165-fps-6da07bfdea9d?source=friends_link&sk=da4215313628fd3ab292ccb39cb702f8)
-[![AI Evaluation](https://img.shields.io/badge/AI_Code_Analysis-Gemini_3.6_Flash-purple)](https://app.igkho-systems.dev/)
+[![AI Evaluation](https://img.shields.io/badge/AI_Code_Analysis-Gemini-purple)](https://app.igkho-systems.dev/)
 
 **Author:** Igor Khozhanov
 
 **Contact:** [khozhanov@gmail.com](mailto:khozhanov@gmail.com) | [LinkedIn](https://www.linkedin.com/in/igor-khozhanov-76964412b/) | Telegram: [@igkho_tg](https://t.me/igkho_tg)
 
-**Status:** Open to remote Senior C++/CUDA & Computer Vision B2B contracts (EU/Global invoicing ready)
-
-**Copyright:** © 2026 Igor Khozhanov. All Rights Reserved.
+**Status:** Open to Senior C++/CUDA & HPC roles and remote B2B contracts (EU/Global invoicing ready)
 
 ---
 
@@ -30,6 +28,8 @@ This project serves as a comprehensive demonstration of a high-performance **Zer
 
 The pipeline supports full end-to-end detection and tracking using TensorRT and ONNX backends, powered by mathematically verified custom CUDA kernels.
 > 📖 **Architectural Deep-Dive (Towards AI):** For a complete breakdown of the three-phase memory lifecycle, PCIe vs. Jetson UMA memory abstractions (`Block.h`), EGL-CUDA hardware interop, custom CUDA tracking kernels, and NVIDIA Nsight Systems traces, read the full article: **[Zero-Host-Copy Inference: Keeping the CPU Out of the Hot Path in a C++/CUDA Pipeline (165 FPS)](https://pub.towardsai.net/zero-host-copy-inference-keeping-the-cpu-out-of-the-hot-path-in-a-c-cuda-pipeline-165-fps-6da07bfdea9d?source=friends_link&sk=da4215313628fd3ab292ccb39cb702f8)**.
+
+> 🚀 **Companion Project (LLM Inference):** The same bare-metal C++17/CUDA architecture (`Block<T>` PCIe/UMA memory abstractions, direct `enqueueV3` execution, and Jetson Orin Nano + RTX 3060 Ti parity) is extended to Large Language Models in **[MultiEngineSpeculativeDecoding](https://github.com/Igkho/MultiEngineSpeculativeDecoding)** (TensorRT-LLM + custom warp-primitive verification kernels, ~2x speedup).
 
 * **Hardware-in-the-Loop CI/CD:** Fully automated multi-architecture Docker build and testing pipeline via GitHub Actions. Utilizes self-hosted RTX 3060 Ti (x64) and Jetson Orin Nano (ARM64) runners with persistent host-level TensorRT engine caching to accelerate GPU unit testing.
 
@@ -142,7 +142,7 @@ cd ZeroHostCopyInference
 
 mkdir models
 mv ~/Downloads/best_int8.onnx ./models/
-bash download_frames_data.sh
+bash download_frames_data.sh # optional: needed for the ~215 FPS image-directory benchmark (-i /app/frames/)
 
 docker run --rm --gpus all \
   -v $(pwd)/video:/app/video \
@@ -302,7 +302,7 @@ Both **TensorRT** (Highly Optimized) and **ONNX Runtime** (Generic Compatibility
 
 Reviewing candidate repositories is time-consuming. To streamline the evaluation process, I built the **[Technical Profile AI Analyzer](https://app.igkho-systems.dev/)**. 
 
-This self-service tool automatically ingests the raw code from this project (along with my other primary repositories) and analyzes it using Google's Gemini 3.6 Flash in High-Thinking mode. The underlying prompt architecture forces the LLM to act as a highly critical Lead Systems Engineer, extracting explicitly verified skills, estimating architectural maturity, identifying potential blind spots for interview probes, and offering the final brief as a downloadable PDF report. 
+This self-service tool automatically ingests the raw code from this project (along with my other primary repositories) and analyzes it using Google's Gemini in High-Thinking mode. The underlying prompt architecture forces the LLM to act as a highly critical Lead Systems Engineer, extracting explicitly verified skills, estimating architectural maturity, identifying potential blind spots for interview probes, and offering the final brief as a downloadable PDF report. 
 
 👉 **[Run the AI Code Analysis Here](https://app.igkho-systems.dev/)**
 > **Note:** The live demo is hosted on a VPS. If the live VPS demo is unreachable from your network, you can run the analyzer locally. See the instructions in the **[TechProfileAI repository](https://github.com/Igkho/TechProfileAI)**.
@@ -321,9 +321,15 @@ While the code is MIT-licensed, the **assets and models** used in this repositor
 * **Terms:** These assets are provided for **demonstration and educational purposes only**. They are **strictly non-commercial**. You may not use these specific video files in any commercial product or service.
 * **Attribution:** The watermarks on these videos must remain intact as per the platform's Terms of Service.
 
-### 2. Model Licensing
+#### 2. Model Licensing
 
 * **Example:** If you use **YOLOv8** (Ultralytics) with this pipeline, be aware that YOLOv8 is licensed under **AGPL-3.0**.
 * **Implication:** Integrating an AGPL-3.0 model may legally require your entire combined application to comply with AGPL-3.0 terms (i.e., open-sourcing your entire project).
 
 **User Responsibility:** This repository provides the *execution engine* only. No models are bundled. You are responsible for verifying and complying with the license of any specific ONNX/TensorRT model you choose to load.
+
+#### 3. Pre-Built Docker Container Images (NVIDIA Software)
+
+* **Scope of MIT License:** The MIT License applies **only** to this repository's source code and compiled application binaries (`ZeroCopyInference`, `ZeroCopyInferenceTests`). It does **not** apply to the underlying OS or NVIDIA runtime layers packaged inside the pre-built container images (`ghcr.io/igkho/zerohostcopyinference:latest-x64` and `latest-jetson`).
+* **NVIDIA Components:** The pre-built images are derived from official NVIDIA NGC base containers (`nvcr.io/nvidia/tensorrt` and `nvcr.io/nvidia/l4t-tensorrt`). All bundled NVIDIA CUDA, TensorRT, cuDNN, and Jetson L4T/MMAPI libraries remain subject to the **[NVIDIA Deep Learning Container License](https://developer.nvidia.com/ngc/nvidia-deep-learning-container-license)** and applicable NVIDIA Software License Agreements, with original NVIDIA notices retained inside the images. By pulling or running the pre-built images, you agree to those terms.
+* **Third-Party Libraries:** Bundled open-source dependencies (FFmpeg, ONNX Runtime, CLI11, yaml-cpp, GoogleTest) remain governed by their respective licenses.

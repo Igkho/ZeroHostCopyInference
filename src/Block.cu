@@ -224,6 +224,7 @@ CudaError Block<T, MemType>::fill_back(size_t offset, T val, cudaStream_t stream
             CUDA_CHECK_KERNEL(stream);
         }
     } else {
+        CUDA_TRY(cudaStreamSynchronize(stream));
         T* fill_ptr = ptr_ + offset;
         if (sizeof(T) == 1 || val == static_cast<T>(0)) {
             std::memset(fill_ptr, val == static_cast<T>(0) ? 0 : static_cast<int>(val), bytes_to_fill);
