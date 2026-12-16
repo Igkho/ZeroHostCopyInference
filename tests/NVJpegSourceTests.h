@@ -213,14 +213,16 @@ TEST_F(NVJpegSourceTest, EntireCorruptBatchAdvancesToNextValidBatch) {
     ASSERT_CUDA_SUCCESS(NVJpegSource::Create(source, test_dir_.string(), 64, 64, batchSize));
 
     BatchData batch;
-    bool process = false;
+    bool process = true;
 
     ASSERT_CUDA_SUCCESS(source->GetNextBatch(batch, batchSize, process));
 
-    EXPECT_TRUE(process) << "Must recursively fetch the next chunk if the current chunk completely fails";
+    EXPECT_TRUE(process) << "Must skip bad chunk and return next valid chunk in a single call";
     EXPECT_EQ(batch.batchSize, 1) << "Must return the 1 valid image from Chunk 2";
     EXPECT_EQ(batch.width, 64);
     EXPECT_EQ(batch.height, 64);
+    ASSERT_EQ(batch.sourceIdentifiers.size(), 1);
+    EXPECT_EQ(batch.sourceIdentifiers[0], "0002");
 }
 
 // New test verifying that terminal corruptions don't cause infinite loops
@@ -238,6 +240,39 @@ TEST_F(NVJpegSourceTest, CorruptImagesAtEOFYieldsNoProcess) {
     ASSERT_CUDA_SUCCESS(source->GetNextBatch(batch, batchSize, process));
 
     EXPECT_FALSE(process) << "Pipeline must cleanly signal EOF if remaining images are corrupt";
+    EXPECT_EQ(batch.batchSize, 0);
+    EXPECT_TRUE(batch.sourceIdentifiers.empty());
+}
+
+// Stress-test the iterative loop across multiple consecutive bad batches and double-buffer wrap-arounds
+TEST_F(NVJpegSourceTest, SkipsMultipleConsecutiveCorruptBatchesIteratively) {
+    int batchSize = 2;
+    // 10 corrupt images (5 full bad batches) followed by 1 valid image in batch 6
+    for (int i = 0; i < 10; ++i) {
+        CreateCorruptJpeg(i);
+    }
+    CreateValidJpeg(10);
+
+    std::unique_ptr<ISource> source;
+    ASSERT_CUDA_SUCCESS(NVJpegSource::Create(source, test_dir_.string(), 64, 64, batchSize));
+
+    BatchData batch;
+    bool process = true;
+
+    ASSERT_CUDA_SUCCESS(source->GetNextBatch(batch, batchSize, process));
+
+    EXPECT_TRUE(process) << "Must iteratively skip all 5 corrupt chunks and yield the valid frame";
+    EXPECT_EQ(batch.batchSize, 1);
+    ASSERT_EQ(batch.sourceIdentifiers.size(), 1);
+    EXPECT_EQ(batch.sourceIdentifiers[0], "0010");
+
+    if (batch.readyEvent) {
+        ASSERT_EQ(cudaEventSynchronize(*batch.readyEvent), cudaSuccess);
+    }
+
+    // Next call must cleanly signal EOF
+    ASSERT_CUDA_SUCCESS(source->GetNextBatch(batch, batchSize, process));
+    EXPECT_FALSE(process);
     EXPECT_EQ(batch.batchSize, 0);
 }
 

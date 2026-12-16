@@ -11,6 +11,7 @@
 #include "BatchData.h"
 #include "BatchDetections.h"
 #include "helpers.h"
+#include <future>
 
 namespace cropandweed {
 
@@ -32,6 +33,9 @@ struct TestContext {
 
     // Simulation timing
     int sourceDelayMs = 0;
+
+    int failDetectorAtCall = -1; // -1 = never fail
+    int detectorDelayMs = 0;     // Slows consumer so fast producer fills preProcessQueue_
 };
 
 // --- MOCK COMPONENTS ---
@@ -100,7 +104,13 @@ public:
     explicit MockDetector(std::shared_ptr<TestContext> ctx) : ctx_(ctx) {}
 
     CudaError Detect(const BatchData& input, BatchDetections &output) override {
-        ctx_->detectorCalls++;
+        int callIdx = ctx_->detectorCalls.fetch_add(1);
+        if (ctx_->detectorDelayMs > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(ctx_->detectorDelayMs));
+        }
+        if (ctx_->failDetectorAtCall >= 0 && callIdx >= ctx_->failDetectorAtCall) {
+            return CudaError(ERROR_SOURCE, "Simulated detector failure");
+        }
 
         // Initialize Output
         CUDA_TRY(output.Init(input.batchSize));
@@ -232,6 +242,34 @@ TEST_F(InferencePipelineTest, HandlesEmptySource) {
     EXPECT_EQ(ctx_->sourceCalls.load(), 1); // 1 call -> returns false
     EXPECT_EQ(ctx_->detectorCalls.load(), 0);
     EXPECT_EQ(ctx_->sinkCalls.load(), 0);
+}
+
+TEST_F(InferencePipelineTest, DetectorFailureOnFullQueueDoesNotDeadlock) {
+    ctx_->maxBatches = 50;      // Far exceeds preProcessQueue_ capacity (5)
+    ctx_->sourceDelayMs = 0;    // Fast producer saturates preProcessQueue_
+    ctx_->detectorDelayMs = 20; // Gives producer time to block on Push()
+    ctx_->failDetectorAtCall = 1;
+
+    auto src = std::make_unique<MockSource>(ctx_);
+    auto det = std::make_unique<MockDetector>(ctx_);
+    auto sink = std::make_unique<MockSink>(ctx_);
+
+    InferencePipeline pipeline(std::move(src), std::move(det), std::move(sink), ctx_->batchSize);
+
+    // Run in a future so a deadlock regression fails cleanly instead of hanging CI
+    auto fut = std::async(std::launch::async, [&pipeline]() {
+        return pipeline.Run();
+    });
+
+    auto status = fut.wait_for(std::chrono::seconds(5));
+    ASSERT_EQ(status, std::future_status::ready)
+        << "Pipeline deadlocked when detector failed while preProcessQueue_ was full";
+
+    CudaError err = fut.get();
+    EXPECT_FALSE(CudaError::IsFailure(err));
+    EXPECT_LT(ctx_->sourceCalls.load(), ctx_->maxBatches)
+        << "Producer should abort early once detector fails";
+    EXPECT_GE(ctx_->detectorCalls.load(), 2);
 }
 
 } // namespace cropandweed

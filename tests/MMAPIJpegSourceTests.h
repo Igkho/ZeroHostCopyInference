@@ -200,15 +200,11 @@ TEST_F(MMAPIJpegSourceTest, EntireCorruptBatchAdvancesToNextValidBatch) {
     ASSERT_CUDA_SUCCESS(MMAPIJpegSource::Create(source, test_dir_.string(), 64, 64, 2));
 
     BatchData batch;
-    bool process = false;
+    bool process = true;
 
-    int retries = 0;
-    while (!process && retries < 5) {
-        ASSERT_CUDA_SUCCESS(source->GetNextBatch(batch, 2, process));
-        retries++;
-    }
+    ASSERT_CUDA_SUCCESS(source->GetNextBatch(batch, 2, process));
 
-    EXPECT_TRUE(process) << "Must successfully fetch the next valid chunk after skipping bad chunk";
+    EXPECT_TRUE(process) << "Must skip bad chunk and return next valid chunk in a single call";
     EXPECT_EQ(batch.batchSize, 1) << "Must return the 1 valid image from Chunk 2";
     EXPECT_EQ(batch.width, 64);
     EXPECT_EQ(batch.height, 64);
@@ -225,13 +221,9 @@ TEST_F(MMAPIJpegSourceTest, CorruptImagesAtEOFYieldsNoProcess) {
     BatchData batch;
     bool process = true; // Initialize to true to verify it correctly flips to false
 
-    // Try to fetch. The hardware will skip both, find 0 valid frames, and return.
     ASSERT_CUDA_SUCCESS(source->GetNextBatch(batch, 4, process));
 
-    // The next call will hit the EOF condition (frames_in_buffer_ == 0)
-    ASSERT_CUDA_SUCCESS(source->GetNextBatch(batch, 4, process));
-
-    EXPECT_FALSE(process) << "Pipeline must cleanly signal EOF if remaining images are corrupt";
+    EXPECT_FALSE(process) << "Must immediately flip process to false when remaining images are corrupt";
     EXPECT_EQ(batch.batchSize, 0);
 }
 

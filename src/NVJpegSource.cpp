@@ -145,107 +145,106 @@ CudaError NVJpegSource::Init() {
 }
 
 CudaError NVJpegSource::GetNextBatch(BatchData& outBatch, size_t batchSize, bool& process) {
-    int buf_idx = active_buffer_;
+    while (true) {
+        int buf_idx = active_buffer_;
 
-    // Save the frame count before dispatching the next batch
-    int current_chunk_frames = frames_in_buffer_[buf_idx];
+        // Save the frame count before dispatching the next batch
+        int current_chunk_frames = frames_in_buffer_[buf_idx];
 
-    // 1. Check for End of Stream
-    if (current_chunk_frames == 0) {
-        process = false;
-        // Explicitly clear metadata on EOF.
-        // If this was reached via a recursive call skipping corrupt frames,
-        // the parent call's Init() already set batchSize to the requested capacity.
-        outBatch.batchSize = 0;
-        outBatch.sourceIdentifiers.clear();
-        return CudaError();
-    }
+        // Check for End of Stream
+        if (current_chunk_frames == 0) {
+            process = false;
+            outBatch.batchSize = 0;
+            outBatch.sourceIdentifiers.clear();
+            return CudaError();
+        }
 
-    if (batchSize > batch_size_) {
-        return CudaError(ERROR_SOURCE, "Requested batchSize exceeds pre-allocated pool");
-    }
+        if (batchSize > batch_size_) {
+            return CudaError(ERROR_SOURCE, "Requested batchSize exceeds pre-allocated pool");
+        }
 
-    // Safe VRAM/Event Warm-Up
-    // Uses requested target sizes. Fast O(1) no-op if recycled.
-    CUDA_TRY(outBatch.Init(batchSize, targetW_, targetH_, *cuda_stream_));
+        // Gather Async Threads together
+        std::vector<NVJpegDecodeStatus> valid_statuses;
+        int num_threads = std::min(current_chunk_frames, DECODERS_PER_BUFFER);
 
-    // Gather Async Threads together
-    std::vector<NVJpegDecodeStatus> valid_statuses;
-    int num_threads = std::min(current_chunk_frames, DECODERS_PER_BUFFER);
-
-    for (int t = 0; t < num_threads; ++t) {
-        std::vector<NVJpegDecodeStatus> chunk_statuses = futures_[buf_idx][t].get();
-        for (const auto& status : chunk_statuses) {
-            if (status.success) {
-                valid_statuses.push_back(status);
-            } else {
-                std::cerr << "\n[NVJpegSource] Warning: Skipping bad file '"
-                          << status.filename << "': " << status.err.Text() << std::endl;
+        for (int t = 0; t < num_threads; ++t) {
+            std::vector<NVJpegDecodeStatus> chunk_statuses = futures_[buf_idx][t].get();
+            for (const auto& status : chunk_statuses) {
+                if (status.success) {
+                    valid_statuses.push_back(status);
+                } else {
+                    std::cerr << "\n[NVJpegSource] Warning: Skipping bad file '"
+                              << status.filename << "': " << status.err.Text() << std::endl;
+                }
             }
         }
-    }
 
-    int validCount = valid_statuses.size();
-    if (validCount == 0) {
-        // Free buffer, switch, and recursively fetch the next chunk
+        int validCount = valid_statuses.size();
+        if (validCount == 0) {
+            // Free buffer, switch, and recursively fetch the next chunk
+            CUDA_TRY(cudaEventRecord(*dma_complete_event_[buf_idx], *cuda_stream_));
+            frameCounter_ += current_chunk_frames;
+            DispatchAsyncBatch(buf_idx);
+            active_buffer_ = (active_buffer_ + 1) & 0x01;
+            std::cerr << "\n[NVJpegSource] Warning: Skipping fully bad batch." << std::endl;
+            continue;
+        }
+
+        // Safe VRAM/Event Warm-Up
+        // Uses requested target sizes. Fast O(1) no-op if recycled.
+        CUDA_TRY(outBatch.Init(batchSize, targetW_, targetH_, *cuda_stream_));
+
+        size_t framePixelsTarget = targetW_ * targetH_;
+        // Main-Thread Operations (Color Conversion)
+        for (int k = 0; k < validCount; ++k) {
+            const NVJpegDecodeStatus& status = valid_statuses[k];
+            int i = status.batch_index;
+            auto& res = resource_pool_[buf_idx][i];
+
+            float* batch_dst = outBatch.deviceData.data() + (k * framePixelsTarget * 3);
+
+            // Convert the decoded RGB planar bytes to normalized floats
+            CUDA_TRY(ResizeAndCastRGBPlanar(
+                res.decoded_pixels.data(),
+                res.decoded_pixels.data() + status.width * status.height,
+                res.decoded_pixels.data() + 2 * status.width * status.height,
+                status.width, status.height, status.width,
+                batch_dst, targetW_, targetH_, *cuda_stream_));
+
+            // Fast stack-based formatting (Zero Allocation)
+            char id_buf[16];
+            std::snprintf(id_buf, sizeof(id_buf), "%04zu", frameCounter_ + i);
+            // Direct assignment from stack buffer (Reuses string memory/SSO)
+            outBatch.sourceIdentifiers[k] = id_buf;
+        }
+
+        // Zero-fill padding (if batch is incomplete)
+        if (validCount < batchSize) {
+            size_t offset = validCount * framePixelsTarget * 3;
+            CUDA_TRY(outBatch.deviceData.fill_back(offset, 0.0f, *cuda_stream_));
+        }
+
+        // Write the conversion finish event (Releases memory for async threads on next cycle)
         CUDA_TRY(cudaEventRecord(*dma_complete_event_[buf_idx], *cuda_stream_));
-        active_buffer_ = (active_buffer_ + 1) & 0x01;
-        frameCounter_ += current_chunk_frames;
+
+        CUDA_TRY(cudaEventRecord(*outBatch.readyEvent, *cuda_stream_));
+
+        // Fire all async threads for the next cycle for this buffer
         DispatchAsyncBatch(buf_idx);
-        std::cerr << "\n[NVJpegSource] Warning: Skipping fully bad batch." << std::endl;
-        return GetNextBatch(outBatch, batchSize, process);
+
+        // Switch current buffers set
+        outBatch.batchId = frameCounter_ / batchSize;
+        frameCounter_ += current_chunk_frames;
+        outBatch.batchSize = validCount;
+
+        // Truncate the identifiers vector to match actual valid frames.
+        outBatch.sourceIdentifiers.resize(validCount);
+
+        process = true;
+        active_buffer_ = (active_buffer_ + 1) & 0x01;
+
+        return CudaError();
     }
-
-    size_t framePixelsTarget = targetW_ * targetH_;
-    // Main-Thread Operations (Color Conversion)
-    for (int k = 0; k < validCount; ++k) {
-        const NVJpegDecodeStatus& status = valid_statuses[k];
-        int i = status.batch_index;
-        auto& res = resource_pool_[buf_idx][i];
-
-        float* batch_dst = outBatch.deviceData.data() + (k * framePixelsTarget * 3);
-
-        // Convert the decoded RGB planar bytes to normalized floats
-        CUDA_TRY(ResizeAndCastRGBPlanar(
-            res.decoded_pixels.data(),
-            res.decoded_pixels.data() + status.width * status.height,
-            res.decoded_pixels.data() + 2 * status.width * status.height,
-            status.width, status.height, status.width,
-            batch_dst, targetW_, targetH_, *cuda_stream_));
-
-        // Fast stack-based formatting (Zero Allocation)
-        char id_buf[16];
-        std::snprintf(id_buf, sizeof(id_buf), "%04zu", frameCounter_ + i);
-        // Direct assignment from stack buffer (Reuses string memory/SSO)
-        outBatch.sourceIdentifiers[k] = id_buf;
-    }
-
-    // Zero-fill padding (if batch is incomplete)
-    if (validCount < batchSize) {
-        size_t offset = validCount * framePixelsTarget * 3;
-        CUDA_TRY(outBatch.deviceData.fill_back(offset, 0.0f, *cuda_stream_));
-    }
-
-    // Write the conversion finish event (Releases memory for async threads on next cycle)
-    CUDA_TRY(cudaEventRecord(*dma_complete_event_[buf_idx], *cuda_stream_));
-
-    CUDA_TRY(cudaEventRecord(*outBatch.readyEvent, *cuda_stream_));
-
-    // Fire all async threads for the next cycle for this buffer
-    DispatchAsyncBatch(buf_idx);
-
-    // Switch current buffers set
-    outBatch.batchId = frameCounter_ / batchSize;
-    frameCounter_ += current_chunk_frames;
-    outBatch.batchSize = validCount;
-
-    // Truncate the identifiers vector to match actual valid frames.
-    outBatch.sourceIdentifiers.resize(validCount);
-
-    process = true;
-    active_buffer_ = (active_buffer_ + 1) & 0x01;
-
-    return CudaError();
 }
 
 // True multi-threaded pre-fetching and hardware scheduling

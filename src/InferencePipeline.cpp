@@ -17,6 +17,8 @@ InferencePipeline::InferencePipeline(std::unique_ptr<ISource> src,
 InferencePipeline::~InferencePipeline() {
     // Ensure threads are joined if the object is destroyed before Run() finishes normally
     running_ = false;
+    preProcessQueue_.Stop();
+    postProcessQueue_.Stop();
     for (auto& t : workers_) {
         if (t.joinable()) {
             t.join();
@@ -73,18 +75,22 @@ CudaError InferencePipeline::Run() {
             batchesInFlight_++;
 
             // Push valid batch to processing
-            preProcessQueue_.Push(std::move(batch));
+            if (!preProcessQueue_.Push(std::move(batch))) {
+                --batchesInFlight_;
+                break;
+            }
         }
     }
 
     // Shutdown Sequence
     // Wait for queues to drain
-//    while (running_ && (!preProcessQueue_.Empty() || !postProcessQueue_.Empty())) {
     while (running_ && (batchesInFlight_ > 0)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
     running_ = false;
+    preProcessQueue_.Stop();
+    postProcessQueue_.Stop();
     for (auto& t : workers_) {
         if (t.joinable()) {
             t.join();
@@ -115,14 +121,23 @@ void InferencePipeline::inferenceWorker() {
                 CUDA_CALL(detErr);
 
                 // Push successful result
-                postProcessQueue_.Push({std::move(batch), std::move(results)});
+                if (!postProcessQueue_.Push({std::move(batch), std::move(results)})) {
+                    --batchesInFlight_;
+                    return;
+                }
             } catch (const std::exception& e) {
                 std::cerr << "Pipeline Detector Error: " << e.what() << std::endl;
                 running_ = false; // Stop pipeline on detector failure
+                preProcessQueue_.Stop();
+                postProcessQueue_.Stop();
+                --batchesInFlight_;
                 return;
             } catch (...) {
                 std::cerr << "Pipeline Detector Error: UNKNOWN PROPRIETARY EXCEPTION THROWN!" << std::endl;
                 running_ = false;
+                preProcessQueue_.Stop();
+                postProcessQueue_.Stop();
+                --batchesInFlight_;
                 return;
             }
         }

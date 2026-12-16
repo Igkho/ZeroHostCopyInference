@@ -21,16 +21,19 @@ public:
     /**
      * Pushes a value into the queue.
      */
-    void Push(T value) {
-//        std::lock_guard<std::mutex> lock(mutex_);
+    bool Push(T value) {
         std::unique_lock<std::mutex> lock(mutex_);
 
         // Suspend Producer thread if queue is full (Backpressure)
         if (capacity_ > 0) {
-            cond_full_.wait(lock, [this] { return queue_.size() < capacity_; });
+            cond_full_.wait(lock, [this] { return stopped_ || queue_.size() < capacity_; });
+        }
+        if (stopped_) {
+            return false;
         }
         queue_.push(std::move(value));
         cond_empty_.notify_one();
+        return true;
     }
 
     /**
@@ -40,10 +43,12 @@ public:
     template <typename Rep, typename Period>
     bool TryPop(T& outValue, const std::chrono::duration<Rep, Period>& timeout) {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (!cond_empty_.wait_for(lock, timeout, [this] { return !queue_.empty(); })) {
+        if (!cond_empty_.wait_for(lock, timeout, [this] { return !queue_.empty() || stopped_; })) {
             return false; // Timeout
         }
-        
+        if (queue_.empty()) {
+            return false; // Stopped and drained
+        }
         outValue = std::move(queue_.front());
         queue_.pop();
 
@@ -70,12 +75,25 @@ public:
         return queue_.size();
     }
 
+    /**
+     * Unblocks all waiting producers and consumers for clean shutdown/cancellation.
+     */
+    void Stop() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopped_ = true;
+        }
+        cond_full_.notify_all();
+        cond_empty_.notify_all();
+    }
+
 private:
     std::queue<T> queue_;
     mutable std::mutex mutex_;
     std::condition_variable cond_empty_; // Waits for items to process
     std::condition_variable cond_full_;  // Waits for space to become available
     size_t capacity_;                    // Max items allowed before blocking};
+    bool stopped_{false};
 };
 
 } // namespace cropandweed

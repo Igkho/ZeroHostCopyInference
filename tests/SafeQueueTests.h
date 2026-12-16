@@ -207,4 +207,37 @@ TEST_F(SafeQueueTest, DestructorCleansUpRemainingItems) {
     EXPECT_EQ(LifetimeTracker::active_count.load(), 0);
 }
 
+TEST_F(SafeQueueTest, StopUnblocksFullProducerAndWaitingConsumer) {
+    SafeQueue<int> queue(1); // Bounded capacity = 1
+    ASSERT_TRUE(queue.Push(42));
+
+    // Producer thread will block because the queue is full
+    std::atomic<bool> pushReturned{false};
+    bool pushResult = true;
+    std::thread producer([&]() {
+        pushResult = queue.Push(99);
+        pushReturned = true;
+    });
+
+    // Give the producer a moment to enter cond_full_.wait()
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_FALSE(pushReturned.load());
+
+    // Stop() must wake the blocked producer and reject the push
+    queue.Stop();
+    producer.join();
+
+    EXPECT_TRUE(pushReturned.load());
+    EXPECT_FALSE(pushResult) << "Blocked Push() must return false when queue is stopped";
+
+    // Subsequent pushes must also fail immediately
+    EXPECT_FALSE(queue.Push(100));
+
+    // Existing buffered item can still be drained, then TryPop returns false immediately
+    int val = 0;
+    EXPECT_TRUE(queue.TryPop(val, std::chrono::milliseconds(100)));
+    EXPECT_EQ(val, 42);
+    EXPECT_FALSE(queue.TryPop(val, std::chrono::milliseconds(500)));
+}
+
 } // namespace cropandweed

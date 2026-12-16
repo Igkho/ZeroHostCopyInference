@@ -129,135 +129,132 @@ CudaError MMAPIJpegSource::MapAndConvert(DecodeResource& res, float* batch_dst,
 }
 
 CudaError MMAPIJpegSource::GetNextBatch(BatchData& outBatch, size_t batchSize, bool& process) {
-    int buf_idx = active_buffer_;
+    while (true) {
+        int buf_idx = active_buffer_;
 
-    // Save the frame count before dispatching the next batch
-    int current_chunk_frames = frames_in_buffer_[buf_idx];
+        // Save the frame count before dispatching the next batch
+        int current_chunk_frames = frames_in_buffer_[buf_idx];
 
-    // Check for End of Stream
-    if (current_chunk_frames == 0) {
-        process = false;
-        // Explicitly clear metadata on EOF.
-        // If this was reached via a recursive call skipping corrupt frames,
-        // the parent call's Init() already set batchSize to the requested capacity.
-        outBatch.batchSize = 0;
-        outBatch.sourceIdentifiers.clear();
-        return CudaError();
-    }
+        // Check for End of Stream
+        if (current_chunk_frames == 0) {
+            process = false;
+            outBatch.batchSize = 0;
+            outBatch.sourceIdentifiers.clear();
+            return CudaError();
+        }
 
-    if (batchSize > batch_size_) {
-        return CudaError(ERROR_SOURCE, "Requested batchSize exceeds pre-allocated pool");
-    }
+        if (batchSize > batch_size_) {
+            return CudaError(ERROR_SOURCE, "Requested batchSize exceeds pre-allocated pool");
+        }
 
-    // Safe VRAM/Event Warm-Up
-    // Uses requested target sizes. Fast O(1) no-op if recycled.
-    CUDA_TRY(outBatch.Init(batchSize, targetW_, targetH_, *cuda_stream_));
+        // Gather Async Threads together
+        std::vector<MMAPIDecodeStatus> valid_statuses;
+        // Calculate EXACTLY how many threads were actually dispatched for this chunk
+        int num_threads = std::min(current_chunk_frames, DecodeResource::HW_DECODERS_PER_BUFFER);
 
-    // Gather Async Threads together
-    std::vector<MMAPIDecodeStatus> valid_statuses;
-
-    // Calculate EXACTLY how many threads were actually dispatched for this chunk
-    int num_threads = std::min(current_chunk_frames, DecodeResource::HW_DECODERS_PER_BUFFER);
-
-    // Unpack only the active threads
-    for (int t = 0; t < num_threads; ++t) {
-        std::vector<MMAPIDecodeStatus> chunk_statuses = futures_[buf_idx][t].get();
-        for (const auto& status : chunk_statuses) {
-            if (status.success) {
-                valid_statuses.push_back(status);
-            } else {
-                std::cerr << "\n[MMAPIJpegSource] Warning: Skipping bad file '"
-                          << status.filename << "': " << status.err.Text() << std::endl;
-                if (status.new_pitch_linear_surf) {
-                    NvBufSurfaceDestroy(status.new_pitch_linear_surf);
+        // Unpack only the active threads
+        for (int t = 0; t < num_threads; ++t) {
+            std::vector<MMAPIDecodeStatus> chunk_statuses = futures_[buf_idx][t].get();
+            for (const auto& status : chunk_statuses) {
+                if (status.success) {
+                    valid_statuses.push_back(status);
+                } else {
+                    std::cerr << "\n[MMAPIJpegSource] Warning: Skipping bad file '"
+                              << status.filename << "': " << status.err.Text() << std::endl;
+                    if (status.new_pitch_linear_surf) {
+                        NvBufSurfaceDestroy(status.new_pitch_linear_surf);
+                    }
                 }
             }
         }
-    }
 
-    int validCount = valid_statuses.size();
-    if (validCount == 0) {
-        // Free buffer, switch, and skip
-        CUDA_TRY(cudaEventRecord(*dma_complete_event_[buf_idx], *cuda_stream_));
-        active_buffer_ = (active_buffer_ + 1) & 0x01;
-        frameCounter_ += frames_in_buffer_[buf_idx];
-        DispatchAsyncBatch(buf_idx); // Start fetching the next chunk
-        std::cerr << "\n[MMAPIJpegSource] Warning: Skipping fully bad batch: '"
+        int validCount = valid_statuses.size();
+        if (validCount == 0) {
+            // Free buffer, start prefetching into it, advance to the other buffer, and loop
+            CUDA_TRY(cudaEventRecord(*dma_complete_event_[buf_idx], *cuda_stream_));
+            frameCounter_ += frames_in_buffer_[buf_idx];
+            DispatchAsyncBatch(buf_idx); // Start fetching the next chunk
+            active_buffer_ = (active_buffer_ + 1) & 0x01;
+            std::cerr << "\n[MMAPIJpegSource] Warning: Skipping fully bad batch: '"
                   << outBatch.batchId << std::endl;
-        return CudaError(); // Let pipeline retry
-    }
-
-    // Main-Thread EGL Mapping & CUDA Kernel Dispatch
-    for (int k = 0; k < validCount; ++k) {
-        const MMAPIDecodeStatus& status = valid_statuses[k];
-        int i = status.batch_index;
-        auto& res = resource_pool_[buf_idx][i];
-
-        // Process Reallocation ONLY if the async thread detected a geometry change
-        if (status.geometry_changed) {
-
-            // Cleanly teardown old EGL mapping and Pitch Linear surface
-            if (res.egl_cuda_resource) {
-                CUDA_TRY(cudaGraphicsUnregisterResource(res.egl_cuda_resource));
-                res.egl_cuda_resource = nullptr;
-            }
-            if (res.pitch_linear_surf) {
-                CUDA_TRY(NvBufSurfaceUnMapEglImage(res.pitch_linear_surf, 0));
-                CUDA_TRY(NvBufSurfaceDestroy(res.pitch_linear_surf));
-                res.pitch_linear_surf = nullptr;
-            }
-
-            // Update resource trackers
-            res.width = status.new_width;
-            res.height = status.new_height;
-            res.pixfmt = status.new_pixfmt;
-
-            // Take ownership of the NEW surface allocated by the async thread
-            res.pitch_linear_surf = status.new_pitch_linear_surf;
-
-            // Re-register to EGL (Must be done in Main Thread Context!)
-            CUDA_TRY(NvBufSurfaceMapEglImage(res.pitch_linear_surf, 0));
-            EGLImageKHR egl_image = res.pitch_linear_surf->surfaceList[0].mappedAddr.eglImage;
-            CUDA_TRY(cudaGraphicsEGLRegisterImage(&res.egl_cuda_resource, egl_image,
-                                                  cudaGraphicsRegisterFlagsReadOnly));
-
+            continue;
         }
 
-        // Dispatch CUDA Texture conversion
-        CUDA_TRY(MapAndConvert(res, outBatch.deviceData.data(), k, *cuda_stream_));
-        // Fast stack-based formatting (Zero Allocation)
-        char id_buf[16];
-        std::snprintf(id_buf, sizeof(id_buf), "%04zu", frameCounter_ + i);
-        // Direct assignment from stack buffer (Reuses string memory/SSO)
-        outBatch.sourceIdentifiers[k] = id_buf;
+        // Safe VRAM/Event Warm-Up (only once we know we have valid frames)
+        CUDA_TRY(outBatch.Init(batchSize, targetW_, targetH_, *cuda_stream_));
+
+        // Main-Thread EGL Mapping & CUDA Kernel Dispatch
+        for (int k = 0; k < validCount; ++k) {
+            const MMAPIDecodeStatus& status = valid_statuses[k];
+            int i = status.batch_index;
+            auto& res = resource_pool_[buf_idx][i];
+
+            // Process Reallocation ONLY if the async thread detected a geometry change
+            if (status.geometry_changed) {
+
+                // Cleanly teardown old EGL mapping and Pitch Linear surface
+                if (res.egl_cuda_resource) {
+                    CUDA_TRY(cudaGraphicsUnregisterResource(res.egl_cuda_resource));
+                    res.egl_cuda_resource = nullptr;
+                }
+                if (res.pitch_linear_surf) {
+                    CUDA_TRY(NvBufSurfaceUnMapEglImage(res.pitch_linear_surf, 0));
+                    CUDA_TRY(NvBufSurfaceDestroy(res.pitch_linear_surf));
+                    res.pitch_linear_surf = nullptr;
+                }
+
+                // Update resource trackers
+                res.width = status.new_width;
+                res.height = status.new_height;
+                res.pixfmt = status.new_pixfmt;
+
+                // Take ownership of the NEW surface allocated by the async thread
+                res.pitch_linear_surf = status.new_pitch_linear_surf;
+
+                // Re-register to EGL (Must be done in Main Thread Context!)
+                CUDA_TRY(NvBufSurfaceMapEglImage(res.pitch_linear_surf, 0));
+                EGLImageKHR egl_image = res.pitch_linear_surf->surfaceList[0].mappedAddr.eglImage;
+                CUDA_TRY(cudaGraphicsEGLRegisterImage(&res.egl_cuda_resource, egl_image,
+                                                      cudaGraphicsRegisterFlagsReadOnly));
+
+            }
+
+            // Dispatch CUDA Texture conversion
+            CUDA_TRY(MapAndConvert(res, outBatch.deviceData.data(), k, *cuda_stream_));
+            // Fast stack-based formatting (Zero Allocation)
+            char id_buf[16];
+            std::snprintf(id_buf, sizeof(id_buf), "%04zu", frameCounter_ + i);
+            // Direct assignment from stack buffer (Reuses string memory/SSO)
+            outBatch.sourceIdentifiers[k] = id_buf;
+        }
+
+        // Zero-fill padding (if batch is incomplete)
+        if (validCount < batchSize) {
+            size_t offset = validCount * targetW_ * targetH_ * 3;
+            CUDA_TRY(outBatch.deviceData.fill_back(offset, 0.0f, *cuda_stream_));
+        }
+
+        //  Write the conversion finish event into the stream (Releases buffer for next cycle)
+        CUDA_TRY(cudaEventRecord(*dma_complete_event_[buf_idx], *cuda_stream_));
+
+        CUDA_TRY(cudaEventRecord(*outBatch.readyEvent, *cuda_stream_));
+
+        // Fire all async threads for the next cycle for this buffer
+        DispatchAsyncBatch(buf_idx);
+
+        // Switch current buffers set
+        outBatch.batchId = frameCounter_ / batchSize;
+        frameCounter_ += current_chunk_frames;
+        outBatch.batchSize = validCount;
+
+        // Truncate the identifiers vector to match actual valid frames.
+        outBatch.sourceIdentifiers.resize(validCount);
+
+        process = true;
+        active_buffer_ = (active_buffer_ + 1) & 0x01;
+
+        return CudaError();
     }
-
-    // Zero-fill padding (if batch is incomplete)
-    if (validCount < batchSize) {
-        size_t offset = validCount * targetW_ * targetH_ * 3;
-        CUDA_TRY(outBatch.deviceData.fill_back(offset, 0.0f, *cuda_stream_));
-    }
-
-    //  Write the conversion finish event into the stream (Releases buffer for next cycle)
-    CUDA_TRY(cudaEventRecord(*dma_complete_event_[buf_idx], *cuda_stream_));
-
-    CUDA_TRY(cudaEventRecord(*outBatch.readyEvent, *cuda_stream_));
-
-    // Fire all async threads for the next cycle for this buffer
-    DispatchAsyncBatch(buf_idx);
-
-    // Switch current buffers set
-    outBatch.batchId = frameCounter_ / batchSize;
-    frameCounter_ += current_chunk_frames;
-    outBatch.batchSize = validCount;
-
-    // Truncate the identifiers vector to match actual valid frames.
-    outBatch.sourceIdentifiers.resize(validCount);
-
-    process = true;
-    active_buffer_ = (active_buffer_ + 1) & 0x01;
-
-    return CudaError();
 }
 
 void MMAPIJpegSource::DispatchAsyncBatch(int buf_idx) {
